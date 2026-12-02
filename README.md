@@ -74,26 +74,25 @@ At the start of each later run it refreshes that read-only catalog, then:
 1. It first refreshes unresolved deletions, uploads, reviews, and generic-name tasks.
 2. It screens up to `--n_activities` oldest pending entries, stopping sooner when the
    Strava read reserve is reached.
-3. It sends one report containing both unresolved and newly found work.
+3. It sends a report when an action is new or has changed.
 
 The program monitors
 [Strava's read-limit headers](https://developers.strava.com/docs/rate-limits/), keeps
 ten requests in reserve, and stops starting new checks when that reserve is reached.
 Progress is recorded in `<ofolder>/stravamerger-state.json`. Once the historical
-catalog is exhausted, the same unchanged daily command processes only newly discovered
-activities. The summary refresh still lists the catalog so backdated uploads are not
-missed, but it does not download old descriptions or GPS streams again. Activities
-from the current day remain pending so a later upload that day can still be merged.
+catalog is exhausted, each run focuses on new and changed activities. The summary
+refresh still lists the catalog to catch backdated uploads without downloading all
+historical descriptions or GPS streams again. Activities from the current day,
+including uploaded replacements, remain eligible for merges throughout the day.
 Changing a screened activity's catalog metadata, including its activity type, queues
 it and every other activity from the same day for another pass.
 
 
 Queued replacements embed their GPX data in the state file and are uploaded from
 memory as gzip-compressed text. Separate GPX files are temporary recovery backups.
-They and the embedded data are removed after upload or cancellation; terminal jobs are
-pruned after their final notification. The compact history retains IDs, catalog
-summaries, timestamps, unresolved reminders, and pending summaries rather than full
-completed activities.
+They and the embedded data are removed after upload or cancellation. The compact
+history retains IDs, catalog summaries, timestamps, unresolved reminders, and pending
+summaries.
 
 There is no `--force-refresh` flag. Deleting `stravamerger-state.json` starts a new
 oldest-first pass. Do not delete it while replacements are pending because it contains
@@ -103,25 +102,27 @@ after any pending replacements in them have been resolved.
 
 ## Replacement workflow and email
 
-Strava does not allow API deletion of activities. The normal flow takes two cron runs:
+Strava does not allow API deletion of activities. The normal flow takes two scans:
 
 1. The first run prepares and persists the replacement, but does not upload it. The
-   daily report asks you to delete every source or add `nomerge`.
-2. After you delete the sources, the next run uploads the replacement, restores its
-   gear, and includes the Strava link in that run's report.
+   report asks you to delete every source or add `nomerge`.
+2. After you delete every source, the next run uploads the replacement and restores
+   its gear. This can happen on the same day.
 
-Each run sends at most one `StravaMerger - Daily report`, combining uploads, pending
-deletions, generic-name reminders, metadata results, and manual-review warnings.
-Pending deletions are repeated daily. Replacement descriptions use minute-precision
-timestamps; repaired tracks add a concise gap distance and endpoint location.
+Each run sends at most one `StravaMerger - Daily report`. A new or changed deletion
+request, name reminder, or review item triggers a report. It can also include recent
+uploads and metadata updates. An unchanged scan or a successful upload with no
+outstanding action changes is silent.
 
-Deleted sources disappear from the next reminder. Add these case-insensitive markers
-to a Strava activity's public description:
+A matching activity uploaded later that day can extend a pending merge while all
+original sources still exist. If you already approved the earlier merge, its uploaded
+replacement can be one of the sources in the next merge.
+
+Add these case-insensitive markers to a Strava activity's public description:
 
 - `nomerge`: skip merging and hole repair, and cancel a pending replacement;
 - `nofix`: skip hole repair.
 
-Activities created by StravaMerger are excluded automatically.
 Strava's API does not expose the private activity note, so markers placed there cannot
 be detected.
 
@@ -168,10 +169,10 @@ uv run stravamerger \
   --fix-holes
 ```
 
-Hole repair defaults to off; omit `--fix-holes` for merge-only operation. `-n 50` is a
-safe daily upper bound on the default Strava tier; actual work may stop earlier after
-pending actions and quota usage are accounted for. Use the same `--ofolder` or
-explicit `--state` path on every cron run. Use absolute paths in cron.
+Hole repair defaults to off. Omit `--fix-holes` for merge-only operation. The scan
+may stop early to stay within the Strava quota. In cron, use `0 */2 * * *` to scan
+every two hours. Use absolute paths and the same `--ofolder` or explicit `--state`
+path on every run.
 
 Replacing an activity does not preserve kudos, comments, photos, existing segment
 results, or original device attribution. Pending-job GPX backups are removed when the

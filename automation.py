@@ -179,6 +179,9 @@ class JobStore:
         catalog = [
             (activity, _catalog_summary(activity)) for activity in activities
         ]
+        catalog_ids = {str(activity["id"]) for activity, _ in catalog}
+        for key in pending.keys() - catalog_ids:
+            del pending[key]
         changed_dates = set()
         for activity, summary in catalog:
             key = str(activity["id"])
@@ -213,14 +216,11 @@ class JobStore:
             if previous_summary is not None and previous_summary != summary:
                 self.data["checks"].pop(key, None)
                 self.data["reviews"].pop(key, None)
-            day_reopened = _activity_date(summary) in changed_dates
-            if day_reopened:
+            revisit = _is_from_today(summary) or _activity_date(summary) in changed_dates
+            if revisit:
                 screened.discard(activity_id)
                 screened_summaries.pop(key, None)
-            if _is_from_today(activity):
-                screened.discard(activity_id)
-                screened_summaries.pop(key, None)
-            if StravaMerger.is_bot_activity(activity) and not day_reopened:
+            if StravaMerger.is_bot_activity(activity) and not revisit:
                 pending.pop(key, None)
                 screened.discard(activity_id)
                 screened_summaries.pop(key, None)
@@ -337,18 +337,20 @@ class JobStore:
     def remove_name_reminder(self, activity_id: int) -> None:
         self.data["name_reminders"].pop(str(activity_id), None)
 
-    def prune_terminal_jobs(self, recipient: str) -> None:
-        """Drop resolved queue entries after their final notification was delivered."""
+    def prune_terminal_jobs(self, source_exists_cache: dict[int, bool]) -> None:
+        """Drop resolved queue entries once their cleanup is complete."""
         removable = []
         for job_id, job in self.jobs.items():
             if job.get("rebuild_required") or job.get("gear_update_pending"):
                 continue
-            if job["status"] == "cancelled":
-                removable.append(job_id)
-            elif (
-                job["status"] in {"uploaded", "complete"}
-                and job.get("confirmation_notification_recipient") == recipient
-            ):
+            resolved = job["status"] in {"cancelled", "complete"} or (
+                job["status"] == "uploaded"
+                and all(
+                    source_exists_cache.get(source_id) is False
+                    for source_id in job["source_ids"]
+                )
+            )
+            if resolved and _cleanup_job_artifacts(job):
                 removable.append(job_id)
         for job_id in removable:
             del self.jobs[job_id]
@@ -362,6 +364,7 @@ class JobStore:
         replacement: CustomGPX,
         hole_distances_meters: dict[int, list[float]] | None = None,
         hole_details: dict[int, list[dict[str, Any]]] | None = None,
+        supersedes: Sequence[str] = (),
     ) -> dict[str, Any]:
         replacement_data = asdict(replacement.activity)
         replacement_data["filepath"] = (
@@ -408,6 +411,9 @@ class JobStore:
             "uploaded_activity_id": None,
         }
         self.jobs[job_id] = job
+        # Save the replacement and release the old claims in the same state update.
+        for old_job_id in supersedes:
+            self.jobs[old_job_id]["status"] = "cancelled"
         self.save()
         return job
 
@@ -512,6 +518,49 @@ def prepare_oldest_activity_batch(
     return activities, scan_ids
 
 
+def _find_queued_merge_extensions(
+    merger: StravaMerger,
+    store: JobStore,
+    available: list[dict[str, Any]],
+    activities_by_id: dict[int, dict[str, Any]],
+    scan_activity_ids: set[int],
+) -> list[tuple[list[Activity], tuple[str, ...]]]:
+    """Match late same-day activities with merges whose sources still exist."""
+    queued = {
+        job_id: set(job["source_ids"])
+        for job_id, job in store.jobs.items()
+        if job["status"] == "awaiting_deletion"
+        and job["kind"] == "merge"
+        and all(source_id in activities_by_id for source_id in job["source_ids"])
+    }
+    if not queued:
+        return []
+    queued_ids = set().union(*queued.values())
+    queued_sources = [activities_by_id[source_id] for source_id in queued_ids]
+    dates = {_activity_date(activity) for activity in queued_sources}
+    same_day = [
+        activity
+        for activity in available
+        if activity["id"] not in queued_ids and _activity_date(activity) in dates
+    ]
+    new_scan_ids = scan_activity_ids.intersection(activity["id"] for activity in same_day)
+    if not new_scan_ids:
+        return []
+
+    extensions = []
+    for chain in merger.detect_merging_activities(queued_sources + same_day):
+        source_ids = {activity.id for activity in chain}
+        if source_ids.isdisjoint(new_scan_ids):
+            continue
+        affected_jobs = {
+            job_id: ids for job_id, ids in queued.items() if ids & source_ids
+        }
+        # Every source of a superseded job must also be in the new chain.
+        if affected_jobs and all(ids <= source_ids for ids in affected_jobs.values()):
+            extensions.append((chain, tuple(affected_jobs)))
+    return extensions
+
+
 def run_automation(
     merger: StravaMerger,
     *,
@@ -591,6 +640,9 @@ def run_automation(
     )
     available.sort(key=lambda activity: activity["id"] not in rebuild_source_ids)
     try:
+        extensions = _find_queued_merge_extensions(
+            merger, store, available, activities_by_id, scan_activity_ids
+        )
         merge_chains = merger.detect_merging_activities(available)
     except Exception:
         _send_daily_report(
@@ -598,28 +650,17 @@ def run_automation(
             store,
             recipient=recipient,
             summary=summary,
-            activities=activities,
             activities_by_id=activities_by_id,
             source_exists_cache=source_exists_cache,
             generic_name_patterns=generic_name_patterns,
         )
         raise
-    merge_chains = [
-        chain
-        for chain in merge_chains
-        if any(activity.id in scan_activity_ids for activity in chain)
-    ]
-    for chain in merge_chains:
-        logger.info(
-            "Selected merge chain: {}.",
-            " → ".join(f'"{activity.name}"' for activity in chain),
-        )
     merge_chains.sort(
         key=lambda chain: not any(
             activity.id in rebuild_source_ids for activity in chain
         )
     )
-    merged_source_ids = {activity.id for chain in merge_chains for activity in chain}
+    merged_source_ids: set[int] = set()
     google_client = None
     geocoding_client = None
     address_cache: dict[tuple[float, float], str] = {}
@@ -793,7 +834,14 @@ def run_automation(
             return None, []
         return repair_holes(gpx, repairs), hole_details
 
-    for chain in merge_chains:
+    for chain, supersedes in extensions + [(chain, ()) for chain in merge_chains]:
+        chain_ids = {activity.id for activity in chain}
+        if chain_ids.isdisjoint(scan_activity_ids) or chain_ids & merged_source_ids:
+            continue
+        logger.info(
+            "Selected merge chain: {}.",
+            " → ".join(f'"{activity.name}" ({activity.id})' for activity in chain),
+        )
         requests_needed = len(chain) + sum(
             _activity_detail_request_needed(
                 merger,
@@ -818,9 +866,6 @@ def run_automation(
             if activity is not None:
                 store.update_name_reminder(activity, generic_name_patterns)
         if any(activity is None for activity in detailed_activities):
-            merged_source_ids.difference_update(
-                activity.id for activity in chain
-            )
             summary.screened_activity_ids.update(
                 original.id
                 for original, detailed in zip(chain, detailed_activities)
@@ -831,9 +876,6 @@ def run_automation(
             "nomerge" in (activity.get("description") or "").lower()
             for activity in detailed_activities
         ):
-            merged_source_ids.difference_update(
-                activity.id for activity in chain
-            )
             continue
         chain = [
             merger.activity_from_api(activity) for activity in detailed_activities
@@ -850,9 +892,6 @@ def run_automation(
             and "nofix" not in activity.description.lower()
             for activity in chain
         ):
-            merged_source_ids.difference_update(
-                activity.id for activity in chain
-            )
             continue
         original_gpxs = [fetch(activity) for activity in chain]
         replacement_inputs = []
@@ -871,9 +910,6 @@ def run_automation(
             ]
             repaired_count += len(details)
         if not replacement_inputs:
-            merged_source_ids.difference_update(
-                activity.id for activity in chain
-            )
             continue
 
         replacement_activity = merger.get_new_activity(replacement_inputs)
@@ -910,9 +946,11 @@ def run_automation(
             replacement=replacement,
             hole_distances_meters=hole_distances_meters,
             hole_details=hole_details,
+            supersedes=supersedes,
         )
+        merged_source_ids.update(source_ids)
         summary.merged_jobs += 1
-        summary.deferred_jobs += 1
+        summary.deferred_jobs += 1 - len(supersedes)
         summary.repaired_holes += repaired_count
         summary.screened_activity_ids.update(source_ids)
 
@@ -1052,12 +1090,11 @@ def run_automation(
         store,
         recipient=recipient,
         summary=summary,
-        activities=activities,
         activities_by_id=activities_by_id,
         source_exists_cache=source_exists_cache,
         generic_name_patterns=generic_name_patterns,
     )
-    store.prune_terminal_jobs(recipient)
+    store.prune_terminal_jobs(source_exists_cache)
     store.save()
     return summary
 
@@ -1563,7 +1600,6 @@ def _send_daily_report(
     *,
     recipient: str,
     summary: AutomationSummary,
-    activities: list[dict[str, Any]],
     activities_by_id: dict[int, dict[str, Any]],
     source_exists_cache: dict[int, bool],
     generic_name_patterns: Sequence[str],
@@ -1604,35 +1640,43 @@ def _send_daily_report(
     )
     review_messages = list(dict.fromkeys(review_messages))
 
+    for job in confirmation_jobs:
+        store.update_name_reminder(job["replacement"], generic_name_patterns)
     claimed_source_ids = store.claimed_source_ids()
     name_reminders = [
         activity
         for activity in store.data["name_reminders"].values()
         if activity["id"] not in claimed_source_ids
     ]
-    known_reminder_ids = {activity["id"] for activity in name_reminders}
-    for job in confirmation_jobs:
-        replacement = job["replacement"]
-        if (
-            replacement.get("id") not in known_reminder_ids
-            and is_generic_activity_name(
-                replacement.get("name") or "", generic_name_patterns
-            )
-        ):
-            name_reminders.append(replacement)
-            known_reminder_ids.add(replacement["id"])
-            store.update_name_reminder(replacement, generic_name_patterns)
 
-    if not any(
-        (
-            deletion_jobs,
-            confirmation_jobs,
-            review_messages,
-            review_items,
-            name_reminders,
-            summary.info_messages,
-        )
-    ):
+    remaining_sources = {
+        f"delete:{job['id']}": sorted(existing_source_ids.intersection(job["source_ids"]))
+        for job in deletion_jobs
+    }
+    actions = {
+        **remaining_sources,
+        **{f"rename:{activity['id']}": activity["name"] for activity in name_reminders},
+        **{f"review-message:{message}": True for message in review_messages},
+        **{
+            f"review:{item['id']}": [
+                item["reason"],
+                *(_format_hole_detail_html(detail) for detail in item["hole_details"]),
+            ]
+            for item in review_items
+        },
+    }
+    notified = store.data.setdefault("notified_actions", {})
+    previous = notified.get(recipient)
+    if previous is None:
+        # Honor outstanding deletion requests delivered before reports tracked changes.
+        previous = {
+            f"delete:{job['id']}": remaining_sources[f"delete:{job['id']}"]
+            for job in deletion_jobs
+            if job.get("delete_notification_recipient") == recipient
+        }
+    if all(previous.get(key) == value for key, value in actions.items()):
+        notified[recipient] = actions
+        store.save()
         return
     delivered = merger.send_email(
         recipient,
@@ -1648,7 +1692,12 @@ def _send_daily_report(
         ),
     )
     if not delivered:
+        notified[recipient] = {
+            key: previous[key] for key in actions.keys() & previous.keys()
+        }
+        store.save()
         return
+    notified[recipient] = actions
     for job in deletion_jobs:
         job["delete_notified"] = True
         job["delete_notification_recipient"] = recipient
@@ -1706,8 +1755,8 @@ def _upload_jobs(
             summary.uploaded_jobs += 1
             if job.get("gear_update_pending"):
                 summary.review_messages.append(
-                    f'Uploaded replacement "{job["replacement"]["name"]}", but '
-                    f'its gear is pending: {job.get("gear_update_error")}'
+                    f'Gear is still pending on replacement '
+                    f'"{job["replacement"]["name"]}": {job.get("gear_update_error")}'
                 )
         elif result.activity_id in job["source_ids"]:
             job["status"] = "awaiting_deletion"
@@ -2109,8 +2158,7 @@ def _daily_mail_body(
         body.append(
             "<h2>Action required: delete or opt out</h2>"
             "<p>Delete these source activities to accept their prepared replacement, "
-            "or add <code>nomerge</code> to the public description to cancel it. "
-            "They remain here on every daily run until resolved.</p>"
+            "or add <code>nomerge</code> to the public description to cancel it.</p>"
         )
         body.append(
             _delete_mail_sections(
