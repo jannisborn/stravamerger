@@ -421,6 +421,63 @@ class StravaApiTests(unittest.TestCase):
             self.assertEqual(uploads[-1], expected_sources)
             self.assertEqual(send_email.call_count, 2)
 
+    def test_crop_rechecks_a_pending_repair_even_if_already_in_the_catalog(self):
+        folder = self.temporary_directory.name
+        state_path = os.path.join(folder, "state.json")
+        original = {
+            "id": 1,
+            "name": "Felsenegg",
+            "start_date_local": "2026-08-13T08:00:00Z",
+            "elapsed_time": 120,
+            "start_latlng": [47.0, 8.0],
+            "end_latlng": [47.04, 8.0],
+            "sport_type": "Run",
+            "description": "",
+        }
+        cropped = {**original, "elapsed_time": 60, "end_latlng": [47.0001, 8.0]}
+        source = self.merger.activity_from_api(original)
+        replacement = CustomGPX()
+        replacement.set_activity(source)
+        store = JobStore(state_path)
+        store.sync_catalog([cropped], initialize=True)
+        store.record_screened({source.id})
+        store.add(
+            job_id="fix-1",
+            kind="fix",
+            source_activities=[source],
+            replacement=replacement,
+            hole_distances_meters={1: [3690]},
+        )
+        self.merger.google_maps_api_key = None
+        streams = FakeResponse(
+            {
+                "latlng": {"data": [cropped["start_latlng"], cropped["end_latlng"]]},
+                "time": {"data": [0, 60]},
+            }
+        )
+        with (
+            patch.object(self.merger, "get_all_activities", return_value=[cropped]),
+            patch("app.requests.get", return_value=streams) as request,
+            patch.object(self.merger, "send_email") as send_email,
+            patch.object(self.merger, "upload_activities_to_strava") as upload,
+        ):
+            activities, scan_ids = prepare_oldest_activity_batch(self.merger, store, 35)
+            self.assertEqual(scan_ids, {source.id})
+            summary = run_automation(
+                self.merger,
+                activities=activities,
+                output_folder=folder,
+                recipient="me@example.com",
+                state_path=state_path,
+                scan_activity_ids=scan_ids,
+                fix_holes=True,
+            )
+            request.assert_called_once()
+            send_email.assert_not_called()
+            upload.assert_not_called()
+        self.assertEqual(summary.screened_activity_ids, {source.id})
+        self.assertFalse(JobStore(state_path).jobs)
+
     def test_update_activity_gear_uses_replacement_and_source_gear(self):
         with patch(
             "app.requests.put", return_value=FakeResponse({}, status_code=200)

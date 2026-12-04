@@ -179,14 +179,21 @@ class JobStore:
         catalog = [
             (activity, _catalog_summary(activity)) for activity in activities
         ]
-        catalog_ids = {str(activity["id"]) for activity, _ in catalog}
-        for key in pending.keys() - catalog_ids:
+        summaries = {activity["id"]: summary for activity, summary in catalog}
+        for key in pending.keys() - {str(activity_id) for activity_id in summaries}:
             del pending[key]
         changed_dates = set()
+        edited_sources = set()
         for activity, summary in catalog:
             key = str(activity["id"])
             previous_summary = pending.get(key) or screened_summaries.get(key)
             if previous_summary is not None and previous_summary != summary:
+                if any(
+                    summary[field] != previous_summary[field]
+                    for field in summary.keys() & previous_summary.keys()
+                    if field not in {"name", "description"}
+                ):
+                    edited_sources.add(activity["id"])
                 changed_dates.update(
                     date
                     for date in (
@@ -203,6 +210,27 @@ class JobStore:
                 date = _activity_date(summary)
                 if date:
                     changed_dates.add(date)
+        recheck_sources = set()
+        for job in self.jobs.values():
+            if job["status"] not in {"awaiting_deletion", "ready"}:
+                continue
+            if not (
+                job.get("recheck_required")
+                or edited_sources.intersection(job["source_ids"])
+                or any(
+                    _queued_source_changed(source, summaries[source["id"]])
+                    for source in job.get("sources", [])
+                    if source["id"] in summaries
+                )
+            ):
+                continue
+            job["recheck_required"] = True
+            recheck_sources.update(job["source_ids"])
+        changed_dates.update(
+            date
+            for activity_id in recheck_sources
+            if (date := _activity_date(summaries.get(activity_id, {})))
+        )
         added = 0
         for activity, summary in catalog:
             activity_id = int(activity["id"])
@@ -213,10 +241,16 @@ class JobStore:
                 or key in pending
             )
             previous_summary = pending.get(key) or screened_summaries.get(key)
-            if previous_summary is not None and previous_summary != summary:
+            if activity_id in recheck_sources or (
+                previous_summary is not None and previous_summary != summary
+            ):
                 self.data["checks"].pop(key, None)
                 self.data["reviews"].pop(key, None)
-            revisit = _is_from_today(summary) or _activity_date(summary) in changed_dates
+            revisit = (
+                activity_id in recheck_sources
+                or _is_from_today(summary)
+                or _activity_date(summary) in changed_dates
+            )
             if revisit:
                 screened.discard(activity_id)
                 screened_summaries.pop(key, None)
@@ -531,6 +565,7 @@ def _find_queued_merge_extensions(
         for job_id, job in store.jobs.items()
         if job["status"] == "awaiting_deletion"
         and job["kind"] == "merge"
+        and not job.get("recheck_required")
         and all(source_id in activities_by_id for source_id in job["source_ids"])
     }
     if not queued:
@@ -1135,6 +1170,27 @@ def _resume_jobs(
             )
             _cleanup_job_artifacts(job)
             continue
+        if job.get("recheck_required") and job["status"] in {
+            "awaiting_deletion",
+            "ready",
+        }:
+            source_ids = job["source_ids"]
+            if any(
+                source_exists_cache.get(source_id) is False for source_id in source_ids
+            ):
+                job["status"] = "manual_review"
+                job["last_error"] = (
+                    "A source was edited and at least one source is gone. "
+                    "The saved GPX is available for manual recovery."
+                )
+            elif all(source_id in activities_by_id for source_id in source_ids):
+                job["status"] = "cancelled"
+                logger.info("Rechecking {} after a source edit.", job_id)
+            else:
+                continue
+            job.pop("recheck_required")
+            job["updated_at"] = _now()
+            continue
         if (
             job["status"] in {"awaiting_deletion", "ready"}
             and not _has_replacement_gpx(job)
@@ -1581,7 +1637,7 @@ def _outstanding_deletions(
     for job in store.jobs.values():
         if job["status"] not in {"awaiting_deletion", "ready", "uploaded"}:
             continue
-        if _job_opt_out(job, activities_by_id):
+        if job.get("recheck_required") or _job_opt_out(job, activities_by_id):
             continue
         job_source_ids = {
             source_id
@@ -1674,7 +1730,12 @@ def _send_daily_report(
             for job in deletion_jobs
             if job.get("delete_notification_recipient") == recipient
         }
-    if all(previous.get(key) == value for key, value in actions.items()):
+    new_replacement = any(
+        job.get("delete_notification_recipient") != recipient for job in deletion_jobs
+    )
+    if not new_replacement and all(
+        previous.get(key) == value for key, value in actions.items()
+    ):
         notified[recipient] = actions
         store.save()
         return
@@ -2232,6 +2293,41 @@ def _catalog_summary(activity: dict[str, Any]) -> dict[str, Any]:
         for field in CATALOG_KEYS
         if field in activity
     }
+
+
+def _queued_source_changed(source: dict[str, Any], summary: dict[str, Any]) -> bool:
+    """Compare the prepared source with the catalog, even after an edit was recorded."""
+    fields = {
+        "start_date_local": "start_date",
+        "start_date": "start_date_utc",
+        "gear_id": "gear_id",
+        "commute": "commute",
+        "trainer": "trainer",
+    }
+    if any(
+        source[field] != summary[key]
+        for key, field in fields.items()
+        if key in summary and field in source
+    ):
+        return True
+    sport = summary.get("sport_type") or summary.get("type")
+    if sport and "sport" in source and sport != source["sport"]:
+        return True
+    for side in ("start", "end"):
+        key, field = f"{side}_latlng", f"{side}_coords"
+        if (
+            key in summary
+            and field in source
+            and tuple(summary[key] or ()) != tuple(source[field] or ())
+        ):
+            return True
+    start, elapsed = summary.get("start_date_local"), summary.get("elapsed_time")
+    return bool(
+        start
+        and elapsed is not None
+        and source.get("end_date")
+        and StravaMerger.get_end_date(start, elapsed) != source["end_date"]
+    )
 
 
 def _activity_date(activity: dict[str, Any]) -> str | None:
