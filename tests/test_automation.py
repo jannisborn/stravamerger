@@ -437,18 +437,19 @@ class AutomationStateTests(unittest.TestCase):
         self.assertIn("10", JobStore(state_path).data["name_reminders"])
         self.assertIn("Rename generic activities", merger.emails[0][2])
 
-        merger.name = "Canal recovery"
-        run_automation(
-            merger,
-            activities=[],
-            output_folder=self.temporary_directory.name,
-            recipient="me@example.com",
-            state_path=state_path,
-            generic_name_patterns=(r"Lunch .*",),
-        )
+        for name, report_count in (("Lunch Run", 1), ("Lunch Hills", 2), ("Canal recovery", 2)):
+            merger.name = name
+            run_automation(
+                merger,
+                activities=[],
+                output_folder=self.temporary_directory.name,
+                recipient="me@example.com",
+                state_path=state_path,
+                generic_name_patterns=(r"Lunch .*",),
+            )
+            self.assertEqual(len(merger.emails), report_count)
 
         self.assertNotIn("10", JobStore(state_path).data["name_reminders"])
-        self.assertEqual(len(merger.emails), 1)
 
     def test_matching_generic_activity_is_renamed_and_removed_from_reminders(self):
         class Merger:
@@ -786,7 +787,7 @@ class AutomationStateTests(unittest.TestCase):
         self.assertEqual(summary.uploaded_jobs, 1)
         self.assertEqual(len(merger.emails), 0)
 
-    def test_orphaned_upload_is_recovered_and_confirmed(self):
+    def test_orphaned_upload_is_recovered_without_a_confirmation_email(self):
         source = Activity(
             name="Broken Ride",
             id=10,
@@ -853,9 +854,7 @@ class AutomationStateTests(unittest.TestCase):
         )
 
         self.assertNotIn("fix-10", JobStore(state_path).jobs)
-        self.assertEqual(len(merger.emails), 1)
-        self.assertEqual(merger.emails[0][1], "StravaMerger - Daily report")
-        self.assertIn("Strava activity 901", merger.emails[0][2])
+        self.assertEqual(merger.emails, [])
 
     def test_generic_activity_names_and_combined_report(self):
         for period in ("Morning", "Lunch", "Afternoon", "Evening", "Night"):
@@ -1001,8 +1000,7 @@ class AutomationStateTests(unittest.TestCase):
 
         self.assertNotIn("fix-10", JobStore(state_path).jobs)
         self.assertEqual(merger.gear_updates, [(901, "bike-1")])
-        self.assertEqual(len(merger.emails), 1)
-        self.assertIn("Restored gear", merger.emails[0][2])
+        self.assertEqual(merger.emails, [])
 
     def test_awaiting_job_is_emailed_then_uploaded_on_next_run(self):
         source = Activity(
@@ -1110,8 +1108,7 @@ class AutomationStateTests(unittest.TestCase):
 
         self.assertNotIn("fix-10", JobStore(state_path).jobs)
         self.assertEqual(len(merger.uploads), 1)
-        self.assertEqual(len(merger.emails), 2)
-        self.assertIn("Uploaded replacements", merger.emails[1][2])
+        self.assertEqual(len(merger.emails), 1)
         self.assertFalse(os.path.exists(source_path))
         self.assertFalse(os.path.exists(replacement_path))
 
@@ -1659,19 +1656,16 @@ class AutomationStateTests(unittest.TestCase):
             "me@example.com",
         )
 
-        reminded_again = run_automation(
+        unchanged = run_automation(
             merger,
             activities=[],
             output_folder=self.temporary_directory.name,
             recipient="me@example.com",
             state_path=state_path,
         )
-        self.assertEqual(reminded_again.deferred_jobs, 1)
+        self.assertEqual(unchanged.deferred_jobs, 1)
         self.assertEqual(merger.upload_attempts, 0)
-        self.assertEqual(len(merger.emails), 2)
-        self.assertEqual(
-            merger.emails[1][1], "StravaMerger - Daily report"
-        )
+        self.assertEqual(len(merger.emails), 1)
 
         for filename in os.listdir(self.temporary_directory.name):
             if filename.endswith(".gpx"):
@@ -1687,9 +1681,7 @@ class AutomationStateTests(unittest.TestCase):
         self.assertEqual(completed.uploaded_jobs, 1)
         self.assertNotIn("fix-10", JobStore(state_path).jobs)
         self.assertEqual(merger.upload_attempts, 1)
-        self.assertEqual(len(merger.emails), 3)
-        self.assertEqual(merger.emails[2][1], "StravaMerger - Daily report")
-        self.assertIn("Broken Ride", merger.emails[2][2])
+        self.assertEqual(len(merger.emails), 1)
 
 
 if __name__ == "__main__":

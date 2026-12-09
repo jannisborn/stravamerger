@@ -8,7 +8,8 @@ from unittest.mock import patch
 import gpxpy.gpx
 import requests
 
-from app import BOT_MARKER, StravaMerger, StravaRateLimitError
+from app import BOT_MARKER, StravaMerger, StravaRateLimitError, UploadResult
+from automation import JobStore, prepare_oldest_activity_batch, run_automation
 from utils import Activity, CustomGPX
 
 
@@ -276,6 +277,206 @@ class StravaApiTests(unittest.TestCase):
 
         activities[1].activity.gear_id = "bike-2"
         self.assertIsNone(self.merger.get_new_activity(activities).gear_id)
+
+    def test_same_day_merge_reports_follow_activity_changes(self):
+        for approve_morning_merge in (False, True):
+            with self.subTest(approve_morning_merge=approve_morning_merge):
+                self._check_same_day_merges(approve_morning_merge)
+
+    def _check_same_day_merges(self, approve_morning_merge):
+        folder = os.path.join(self.temporary_directory.name, str(approve_morning_merge))
+        state_path = os.path.join(folder, "state.json")
+        today = datetime.now().astimezone().date().isoformat()
+        activities = {
+            activity_id: {
+                "id": activity_id,
+                "name": f"Run {activity_id}",
+                "start_date_local": f"{today}T{hour:02d}:00:00Z",
+                "elapsed_time": 60,
+                "start_latlng": [47.0, 8.0],
+                "end_latlng": [47.0001, 8.0],
+                "sport_type": "Run",
+                "gear_id": "shoes-1",
+                "description": "",
+            }
+            for activity_id, hour in ((1, 8), (2, 9), (3, 18))
+        }
+        streams = FakeResponse(
+            {
+                "latlng": {"data": [[47.0, 8.0], [47.0001, 8.0]]},
+                "time": {"data": [0, 60]},
+            }
+        )
+        self.merger.google_maps_api_key = None
+        self.merger.require_same_gear = True
+        live_activities = {}
+        uploads = []
+
+        def catalog():
+            return [
+                {key: value for key, value in activity.items() if key != "description"}
+                for activity in live_activities.values()
+            ]
+
+        def upload(gpxs):
+            activity = gpxs[0].activity
+            uploads.append(tuple(activity.source_ids))
+            activity.id = 900 + len(uploads)
+            activity.url = f"https://www.strava.com/activities/{activity.id}"
+            live_activities[activity.id] = {
+                **activities[1],
+                "id": activity.id,
+                "name": activity.name,
+                "description": activity.description,
+                "external_id": activity.external_id,
+                "gear_id": activity.gear_id,
+            }
+            return [UploadResult(gpxs[0], True, "Ready", activity_id=activity.id)]
+
+        def run():
+            context, scan_ids = prepare_oldest_activity_batch(
+                self.merger, JobStore(state_path), limit=35
+            )
+            self.assertEqual(scan_ids, set(live_activities))
+            summary = run_automation(
+                self.merger,
+                activities=context,
+                scan_activity_ids=scan_ids,
+                output_folder=folder,
+                recipient="me@example.com",
+                state_path=state_path,
+            )
+            store = JobStore(state_path)
+            store.record_screened(
+                summary.screened_activity_ids | store.claimed_source_ids()
+            )
+            return summary
+
+        with (
+            patch("app.requests.get", return_value=streams),
+            patch.object(self.merger, "get_all_activities", side_effect=catalog),
+            patch.object(self.merger, "get_activity", side_effect=live_activities.get),
+            patch.object(self.merger, "send_email", return_value=True) as send_email,
+            patch.object(self.merger, "upload_activities_to_strava", side_effect=upload),
+        ):
+            run()
+            live_activities[1] = activities[1]
+            run()
+            run()
+            send_email.assert_not_called()
+
+            live_activities[2] = activities[2]
+            run()
+            pair = JobStore(state_path).jobs["merge-1-2"]
+            pair_path = pair["replacement"]["filepath"]
+            self.assertTrue(os.path.isfile(pair_path))
+            self.assertEqual(send_email.call_count, 1)
+            for activity_id in (1, 2):
+                self.assertIn(
+                    f"Strava activity {activity_id}</a>",
+                    send_email.call_args.kwargs["body"],
+                )
+
+            run()
+            run()
+            self.assertEqual(send_email.call_count, 1)
+
+            if approve_morning_merge:
+                live_activities.clear()
+                self.assertEqual(run().uploaded_jobs, 1)
+                self.assertEqual(uploads, [(1, 2)])
+                run()
+                self.assertEqual(send_email.call_count, 1)
+
+            live_activities[3] = activities[3]
+            if not approve_morning_merge:
+                with patch.object(self.merger, "save_replacement", side_effect=OSError):
+                    with self.assertRaises(OSError):
+                        run()
+                self.assertEqual(
+                    JobStore(state_path).jobs["merge-1-2"]["status"], "awaiting_deletion"
+                )
+                self.assertTrue(os.path.isfile(pair_path))
+
+            summary = run()
+            self.assertEqual(send_email.call_count, 2)
+            report = send_email.call_args.kwargs["body"]
+            expected_sources = (901, 3) if approve_morning_merge else (1, 2, 3)
+            self.assertEqual(list(live_activities), list(expected_sources))
+            jobs = JobStore(state_path).jobs
+            self.assertEqual(
+                [job["source_ids"] for job in jobs.values()], [list(expected_sources)]
+            )
+            self.assertEqual(summary.deferred_jobs, 1)
+            self.assertFalse(os.path.exists(pair_path))
+            for activity_id in expected_sources:
+                self.assertIn(f"Strava activity {activity_id}</a>", report)
+            if approve_morning_merge:
+                self.assertNotIn("Strava activity 1</a>", report)
+                self.assertNotIn("Strava activity 2</a>", report)
+
+            run()
+            live_activities.clear()
+            self.assertEqual(run().uploaded_jobs, 1)
+            self.assertEqual(uploads[-1], expected_sources)
+            self.assertEqual(send_email.call_count, 2)
+
+    def test_crop_rechecks_a_pending_repair_even_if_already_in_the_catalog(self):
+        folder = self.temporary_directory.name
+        state_path = os.path.join(folder, "state.json")
+        original = {
+            "id": 1,
+            "name": "Felsenegg",
+            "start_date_local": "2026-08-13T08:00:00Z",
+            "elapsed_time": 120,
+            "start_latlng": [47.0, 8.0],
+            "end_latlng": [47.04, 8.0],
+            "sport_type": "Run",
+            "description": "",
+        }
+        cropped = {**original, "elapsed_time": 60, "end_latlng": [47.0001, 8.0]}
+        source = self.merger.activity_from_api(original)
+        replacement = CustomGPX()
+        replacement.set_activity(source)
+        store = JobStore(state_path)
+        store.sync_catalog([cropped], initialize=True)
+        store.record_screened({source.id})
+        store.add(
+            job_id="fix-1",
+            kind="fix",
+            source_activities=[source],
+            replacement=replacement,
+            hole_distances_meters={1: [3690]},
+        )
+        self.merger.google_maps_api_key = None
+        streams = FakeResponse(
+            {
+                "latlng": {"data": [cropped["start_latlng"], cropped["end_latlng"]]},
+                "time": {"data": [0, 60]},
+            }
+        )
+        with (
+            patch.object(self.merger, "get_all_activities", return_value=[cropped]),
+            patch("app.requests.get", return_value=streams) as request,
+            patch.object(self.merger, "send_email") as send_email,
+            patch.object(self.merger, "upload_activities_to_strava") as upload,
+        ):
+            activities, scan_ids = prepare_oldest_activity_batch(self.merger, store, 35)
+            self.assertEqual(scan_ids, {source.id})
+            summary = run_automation(
+                self.merger,
+                activities=activities,
+                output_folder=folder,
+                recipient="me@example.com",
+                state_path=state_path,
+                scan_activity_ids=scan_ids,
+                fix_holes=True,
+            )
+            request.assert_called_once()
+            send_email.assert_not_called()
+            upload.assert_not_called()
+        self.assertEqual(summary.screened_activity_ids, {source.id})
+        self.assertFalse(JobStore(state_path).jobs)
 
     def test_update_activity_gear_uses_replacement_and_source_gear(self):
         with patch(
